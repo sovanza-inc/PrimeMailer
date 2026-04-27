@@ -68,7 +68,16 @@ WARMUP_BODIES = [
 
 def warmup_quota(account: EmailAccount) -> int:
     """How many warmup emails should this account send today?"""
-    age_days = (utcnow() - account.created_at).days if account.created_at else 0
+    age_days = 0
+    started = account.warmup_started_at or account.created_at
+    if started:
+        # Make both timezone-aware for subtraction
+        now = utcnow()
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        age_days = (now - started).days
     if age_days < 3:
         base = 2
     elif age_days < 7:
@@ -143,30 +152,50 @@ async def run():
         details = []
 
         for ws in workspaces:
-            accounts = (
+            # Sender accounts (not flagged as recipients)
+            senders = (
                 db.query(EmailAccount)
                 .filter(
                     EmailAccount.workspace_id == ws.id,
                     EmailAccount.is_active == True,
+                    EmailAccount.is_warmup_recipient == False,
+                    EmailAccount.warmup_enabled == True,
                 )
                 .all()
             )
+            # All accounts that can receive (other senders + dedicated recipients)
+            recipients_internal = senders[:]  # Titan-to-Titan still happens
+            recipients_external = (
+                db.query(EmailAccount)
+                .filter(
+                    EmailAccount.workspace_id == ws.id,
+                    EmailAccount.is_active == True,
+                    EmailAccount.is_warmup_recipient == True,
+                )
+                .all()
+            )
+            all_recipients = recipients_internal + recipients_external
 
-            if len(accounts) < 2:
-                logger.info(f"  {ws.name}: <2 accounts, skipping warmup")
+            if len(senders) == 0 or len(all_recipients) < 2:
+                logger.info(f"  {ws.name}: not enough accounts, skipping warmup")
                 continue
 
             sender_engine = EmailSender(db, ws.id)
 
-            for sender_acc in accounts:
+            for sender_acc in senders:
                 quota = warmup_quota(sender_acc)
                 sent_today = how_many_sent_today(db, sender_acc.id)
                 remaining = quota - sent_today
                 if remaining <= 0:
                     continue
 
-                # Send 1 warmup email this run (cron runs hourly so ~1/hr max)
-                receiver = random.choice([a for a in accounts if a.id != sender_acc.id])
+                # Prefer EXTERNAL recipients (Gmail/Outlook = real reputation building)
+                # Fall back to internal if no external configured
+                pool = recipients_external if recipients_external else recipients_internal
+                pool = [a for a in pool if a.id != sender_acc.id]
+                if not pool:
+                    continue
+                receiver = random.choice(pool)
 
                 subject = "[warmup] " + expand_spintax(random.choice(WARMUP_SUBJECTS))
                 body = expand_spintax(random.choice(WARMUP_BODIES))
@@ -175,8 +204,8 @@ async def run():
                     to_email=receiver.email,
                     subject=subject,
                     body_html=body,
-                    skip_validation=True,  # we know our own accounts are valid
-                    skip_footer=True,  # warmup emails don't need unsub
+                    skip_validation=True,
+                    skip_footer=True,
                 )
                 if log.status == "sent":
                     total_sent += 1
@@ -184,20 +213,25 @@ async def run():
                         "workspace": ws.name,
                         "from": sender_acc.email,
                         "to": receiver.email,
-                        "subject": subject,
+                        "to_type": "external" if receiver.is_warmup_recipient else "internal",
                     })
 
-                # Recover from spam folder on receiver side
-                recovered = auto_clean_spam(receiver)
-                total_recovered += recovered
+                # Mark warmup_started_at if not set
+                if not sender_acc.warmup_started_at:
+                    sender_acc.warmup_started_at = utcnow()
+                    db.commit()
+
+                # Internal accounts: still recover from spam folder via IMAP
+                if not receiver.is_warmup_recipient:
+                    total_recovered += auto_clean_spam(receiver)
 
         summary = {
             "status": "completed",
             "warmup_emails_sent": total_sent,
-            "spam_recoveries": total_recovered,
+            "spam_recoveries_internal": total_recovered,
             "details": details,
         }
-        logger.info(f"Warmup: {total_sent} sent, {total_recovered} recovered from spam")
+        logger.info(f"Warmup: {total_sent} sent, {total_recovered} internal-recovered")
         print(json.dumps(summary, indent=2))
         return summary
     finally:

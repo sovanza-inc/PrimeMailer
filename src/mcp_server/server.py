@@ -106,6 +106,9 @@ TOOLS: list[types.Tool] = [
                 "tracking_domain": {"type": "string", "description": "e.g. track.acmecorp.com - CNAME to primemailer.sovanza.net"},
                 "unsubscribe_footer_html": {"type": "string", "description": "Custom HTML footer; supports {{unsubscribe_link}}, {{company_name}}, {{company_address}}"},
                 "domain_send_limit_per_hour": {"type": "integer", "description": "Max emails/hour to single recipient domain"},
+                "enable_open_tracking": {"type": "boolean", "description": "Off improves inbox placement during warmup"},
+                "enable_click_tracking": {"type": "boolean", "description": "Off improves inbox placement (highest spam-trigger weight). Most cold-email pros leave off."},
+                "plain_text_only": {"type": "boolean", "description": "Send single text/plain MIME — strongest deliverability lever during warmup. HTML in campaign bodies auto-stripped on send."},
             },
         },
     ),
@@ -139,6 +142,7 @@ TOOLS: list[types.Tool] = [
                 "imap_port": {"type": "integer", "default": 993},
                 "daily_limit": {"type": "integer", "default": 400},
                 "hourly_limit": {"type": "integer", "default": 50},
+                "is_warmup_recipient": {"type": "boolean", "default": False, "description": "If true, this account is used as a Gmail/Outlook warmup destination only (NOT for outbound campaign sends). System will auto-move warmup mail from spam to inbox + reply."},
             },
         },
     ),
@@ -556,6 +560,29 @@ TOOLS: list[types.Tool] = [
         },
     ),
 
+    # Email validation
+    types.Tool(
+        name="validate_leads",
+        description="Run SMTP-level mailbox validation on unverified leads in a workspace. Auto-suppresses invalid emails. Returns counts of valid/invalid/risky/unknown. Slow — ~2.5 min per 100 leads.",
+        inputSchema={
+            "type": "object",
+            "required": ["workspace_id"],
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "limit": {"type": "integer", "default": 500, "description": "Max leads to validate this run (use a large number to validate all)"},
+            },
+        },
+    ),
+    types.Tool(
+        name="get_validation_stats",
+        description="Get email validation status counts for a workspace (valid / invalid / risky / unknown / unverified).",
+        inputSchema={
+            "type": "object",
+            "required": ["workspace_id"],
+            "properties": {"workspace_id": {"type": "string"}},
+        },
+    ),
+
     # Inbox / Unibox
     types.Tool(
         name="list_inbox",
@@ -823,6 +850,13 @@ async def dispatch(name: str, args: dict) -> Any:
         params = {"min_sends": args.get("min_sends", 50)}
         return await api_call("GET", f"/api/campaigns/{args['campaign_id']}/steps/{args['step_id']}/ab-winner",
                               workspace_id=ws, params=params)
+
+    # ── Validation ──
+    if name == "validate_leads":
+        params = {"limit": args.get("limit", 500)}
+        return await api_call("POST", "/api/leads/validate-batch", workspace_id=ws, params=params)
+    if name == "get_validation_stats":
+        return await api_call("GET", "/api/leads/validation-stats", workspace_id=ws)
 
     # ── Inbox ──
     if name == "list_inbox":

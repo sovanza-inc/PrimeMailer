@@ -71,11 +71,28 @@ def render_preview(
     final_html = expand_spintax(rendered_html or "")
     final_text = expand_spintax(rendered_text) if rendered_text else None
 
-    # Inject footer if missing (using sample tracking_id "PREVIEW")
-    tracking_base = (
-        ("https://" + workspace.tracking_domain.lstrip("https://").lstrip("http://").rstrip("/"))
-        if workspace.tracking_domain else "https://primemailer.sovanza.net"
-    )
+    # Determine tracking base (fix: lstrip bug previously chopped 't' off 'track')
+    if workspace.tracking_domain:
+        td = workspace.tracking_domain.rstrip("/")
+        for prefix in ("https://", "http://"):
+            if td.startswith(prefix):
+                td = td[len(prefix):]
+                break
+        tracking_base = "https://" + td
+    else:
+        tracking_base = "https://primemailer.sovanza.net"
+
+    # Click-tracking link rewriting — respect workspace toggle
+    if workspace.enable_click_tracking is None or workspace.enable_click_tracking:
+        import re as _re
+        from urllib.parse import quote as _q
+        def _wrap(m):
+            url = m.group(1)
+            if "unsubscribe" in url.lower() or "track/" in url.lower():
+                return m.group(0)
+            return f'href="{tracking_base}/track/click/PREVIEW?url={_q(url)}"'
+        final_html = _re.sub(r'href="([^"]+)"', _wrap, final_html)
+
     unsub_link = f"{tracking_base}/unsubscribe/PREVIEW"
     company_name = workspace.company_name or workspace.name
     company_addr = workspace.company_address or ""
@@ -86,6 +103,13 @@ def render_preview(
         custom_footer_html=workspace.unsubscribe_footer_html,
     )
 
+    # Append open-pixel if tracking enabled (preview mirrors real send)
+    if workspace.enable_open_tracking is None or workspace.enable_open_tracking:
+        final_html += (
+            f'<img src="{tracking_base}/track/open/PREVIEW" '
+            f'width="1" height="1" alt="" style="display:none;border:0" />'
+        )
+
     return {
         "subject": final_subject,
         "body_html": final_html,
@@ -95,6 +119,10 @@ def render_preview(
         "headers": {
             "List-Unsubscribe": f"<{unsub_link}>",
             "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
+        "tracking": {
+            "open_tracking_enabled": bool(workspace.enable_open_tracking) if workspace.enable_open_tracking is not None else True,
+            "click_tracking_enabled": bool(workspace.enable_click_tracking) if workspace.enable_click_tracking is not None else True,
         },
         "warnings": _check_warnings(final_subject, final_html),
     }

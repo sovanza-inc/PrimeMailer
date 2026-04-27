@@ -37,16 +37,26 @@ document.querySelectorAll('.nav-item').forEach(item => {
     });
 });
 
-function navigateTo(page) {
+function navigateTo(page, params = {}) {
     currentPage = page;
 
-    // Update nav
+    const navTarget = page === 'campaign-detail' ? 'campaigns' : page;
     document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-    document.querySelector(`[data-page="${page}"]`).classList.add('active');
+    const navEl = document.querySelector(`[data-page="${navTarget}"]`);
+    if (navEl) navEl.classList.add('active');
 
-    // Update pages
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-    document.getElementById(`page-${page}`).classList.add('active');
+    const pageEl = document.getElementById(`page-${page}`);
+    if (pageEl) pageEl.classList.add('active');
+
+    // ── Update URL hash so it's bookmarkable ──
+    let hash = '#/' + page;
+    if (page === 'campaign-detail' && (params.id || currentCampaignId)) {
+        hash = `#/campaign/${params.id || currentCampaignId}`;
+    }
+    if (location.hash !== hash) {
+        history.replaceState(null, '', hash);
+    }
 
     // Update title
     const titles = {
@@ -55,6 +65,7 @@ function navigateTo(page) {
         accounts: 'Email Accounts',
         leads: 'Leads',
         campaigns: 'Campaigns',
+        'campaign-detail': 'Campaign Details',
         analytics: 'Analytics',
         'email-logs': 'Email Logs',
         suppressions: 'Suppressions',
@@ -268,6 +279,7 @@ function loadPageData(page) {
         case 'suppressions': loadSuppressions(); break;
         case 'settings': loadSettings(); break;
         case 'inbox': loadInbox(); break;
+        case 'campaign-detail': loadCampaignDetail(); break;
     }
 }
 
@@ -347,6 +359,30 @@ async function openReply(replyId) {
 
         const campaignTag = r.campaign ? `<span><span class="label">Campaign:</span><strong>${escapeHtml(r.campaign.name)}</strong></span>` : '';
 
+        // AI classification badge
+        const aiBadge = r.ai_classification ? `
+            <span class="ai-badge ai-badge-${r.ai_classification}">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                AI: ${r.ai_classification.replace('_', ' ')}
+            </span>
+        ` : '';
+
+        // Pre-fill AI draft if present and not yet sent
+        const aiDraftBlock = (r.ai_draft_body_html && !r.ai_draft_sent) ? `
+            <div class="ai-draft-banner">
+                <div class="ai-draft-header">
+                    <strong>✨ AI suggested reply</strong>
+                    <span style="font-size:11px;color:var(--text-muted)">Edit before sending or click Use Draft</span>
+                </div>
+                <div class="ai-draft-actions">
+                    <button class="btn btn-sm btn-primary" onclick="useAiDraft('${r.id}')">Use Draft</button>
+                    <button class="btn btn-sm btn-outline" onclick="regenerateAiDraft('${r.id}')">Regenerate</button>
+                </div>
+            </div>
+        ` : '';
+
+        const aiSentNote = r.ai_draft_sent ? `<div class="ai-draft-sent">✓ AI auto-replied to this (e.g. unsubscribe handled)</div>` : '';
+
         detail.innerHTML = `
             <div class="reply-detail-header">
                 <div class="reply-detail-actions">
@@ -369,15 +405,18 @@ async function openReply(replyId) {
                     <span><span class="label">To:</span>${escapeHtml(r.to_email || '')}</span>
                     <span><span class="label">Received:</span>${timeAgo(r.received_at)}</span>
                     ${campaignTag}
+                    ${aiBadge}
                 </div>
                 ${leadCard}
+                ${aiSentNote}
             </div>
             <div class="reply-detail-body">
-                <iframe id="replyBodyFrame" sandbox></iframe>
+                <iframe id="replyBodyFrame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
             </div>
             <div class="reply-compose">
+                ${aiDraftBlock}
                 <form onsubmit="sendReply(event, '${r.id}')">
-                    <textarea name="body" placeholder="Type your reply..." required></textarea>
+                    <textarea name="body" id="replyBody-${r.id}" placeholder="Type your reply..." required></textarea>
                     <div class="reply-compose-actions">
                         <span class="reply-compose-info">Replying from <strong>${escapeHtml(r.to_email || '')}</strong> · subject: <strong>Re: ${escapeHtml(r.subject || '')}</strong></span>
                         <button type="submit" class="btn btn-primary">Send Reply</button>
@@ -447,6 +486,39 @@ async function updateLeadStatus(leadId, status) {
     } catch (e) { toast(e.message, 'error'); }
 }
 
+async function useAiDraft(replyId) {
+    try {
+        const r = await api(`/api/inbox/${replyId}`);
+        if (!r.ai_draft_body_html) {
+            toast('No AI draft available', 'error');
+            return;
+        }
+        // Strip HTML to plain text for the textarea
+        const tmp = document.createElement('div');
+        tmp.innerHTML = r.ai_draft_body_html;
+        const textarea = document.getElementById(`replyBody-${replyId}`);
+        if (textarea) {
+            textarea.value = tmp.textContent.trim();
+            textarea.focus();
+            textarea.scrollTop = textarea.scrollHeight;
+        }
+        toast('AI draft loaded — edit and send', 'success');
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+}
+
+async function regenerateAiDraft(replyId) {
+    toast('Regenerating with AI...', 'info');
+    try {
+        await api(`/api/inbox/${replyId}/regenerate-draft`, { method: 'POST' });
+        openReply(replyId);  // reload the view
+        toast('New draft ready', 'success');
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+}
+
 async function sendReply(e, replyId) {
     e.preventDefault();
     const form = e.target;
@@ -487,6 +559,9 @@ async function loadSettings() {
         if (form.webhook_url) form.webhook_url.value = ws.webhook_url || '';
         if (form.webhook_secret) form.webhook_secret.value = ws.webhook_secret || '';
         if (form.calendar_link) form.calendar_link.value = ws.calendar_link || '';
+        if (form.enable_open_tracking) form.enable_open_tracking.checked = ws.enable_open_tracking !== false;
+        if (form.enable_click_tracking) form.enable_click_tracking.checked = ws.enable_click_tracking !== false;
+        if (form.plain_text_only) form.plain_text_only.checked = ws.plain_text_only === true;
     } catch (e) {
         toast(`Error loading settings: ${e.message}`, 'error');
     }
@@ -499,6 +574,10 @@ async function submitSettings(e) {
     if (data.domain_send_limit_per_hour) {
         data.domain_send_limit_per_hour = parseInt(data.domain_send_limit_per_hour);
     }
+    // Checkboxes: present in FormData only when checked
+    data.enable_open_tracking = form.enable_open_tracking?.checked ?? true;
+    data.enable_click_tracking = form.enable_click_tracking?.checked ?? true;
+    data.plain_text_only = form.plain_text_only?.checked ?? false;
     try {
         await fetch(`${API}/api/workspaces/${activeWorkspace.id}`, {
             method: 'PATCH',
@@ -649,20 +728,22 @@ async function loadAccounts() {
         }
 
         tbody.innerHTML = accounts.map(a => {
-            const healthPct = 100; // Will come from warmup monitor
-            const healthColor = healthPct > 70 ? 'var(--green)' : healthPct > 40 ? 'var(--orange)' : 'var(--red)';
+            const role = a.is_warmup_recipient ? 'Warmup recipient' : 'Sender';
+            const roleClass = a.is_warmup_recipient ? 'badge-purple' : 'badge-active';
+            let warmupCell = '—';
+            if (a.warmup_started_at) {
+                const days = Math.floor((Date.now() - new Date(a.warmup_started_at).getTime()) / 86400000);
+                warmupCell = `Day ${days + 1} <span style="color:var(--text-muted);font-size:11px">· score ${Math.round(a.warmup_score || 0)}%</span>`;
+            }
             return `
                 <tr>
                     <td><strong>${a.email}</strong></td>
+                    <td><span class="badge" style="background:${a.is_warmup_recipient ? 'var(--purple-bg)' : 'var(--blue-bg)'};color:${a.is_warmup_recipient ? 'var(--purple)' : 'var(--blue)'}">${role}</span></td>
                     <td>${a.provider}</td>
                     <td><span class="badge ${a.is_active ? 'badge-active' : 'badge-paused'}">${a.is_active ? 'Active' : 'Inactive'}</span></td>
-                    <td>
-                        <div class="health-bar"><div class="health-fill" style="width: ${healthPct}%; background: ${healthColor}"></div></div>
-                        ${healthPct}%
-                    </td>
-                    <td>${a.sent_today}</td>
-                    <td>${a.daily_limit}</td>
-                    <td>${a.remaining}</td>
+                    <td>${warmupCell}</td>
+                    <td>${a.is_warmup_recipient ? '—' : a.sent_today}</td>
+                    <td>${a.is_warmup_recipient ? '—' : a.daily_limit}</td>
                     <td>
                         <button class="btn btn-sm btn-outline" onclick="toggleAccount('${a.id}', ${!a.is_active})">
                             ${a.is_active ? 'Disable' : 'Enable'}
@@ -697,6 +778,7 @@ async function submitAddAccount(e) {
     data.imap_port = parseInt(data.imap_port);
     data.daily_limit = parseInt(data.daily_limit);
     data.hourly_limit = 50;
+    data.is_warmup_recipient = form.is_warmup_recipient?.checked ?? false;
 
     try {
         await api('/api/accounts', { method: 'POST', body: JSON.stringify(data) });
@@ -813,46 +895,355 @@ async function loadCampaigns() {
             return;
         }
 
-        // Load detailed stats for each campaign
         const detailed = await Promise.all(
             campaigns.map(c => api(`/api/campaigns/${c.id}`).catch(() => c))
         );
 
-        grid.innerHTML = detailed.map(c => `
+        grid.innerHTML = detailed.map((c, i) => {
+            const id = campaigns[i].id;  // canonical id
+            return `
             <div class="campaign-card">
                 <div class="campaign-card-header">
-                    <h3>${c.campaign || c.name}</h3>
+                    <h3 style="cursor:pointer; color:var(--text-primary)" onclick="openCampaignDetail('${id}')">${escapeHtml(c.campaign || c.name)}</h3>
                     <span class="badge badge-${c.status}">${c.status}</span>
                 </div>
                 <div class="campaign-stats">
-                    <div class="campaign-stat">
-                        <span class="campaign-stat-value" style="color: var(--blue)">${num(c.total_sent || 0)}</span>
-                        <span class="campaign-stat-label">Sent</span>
-                    </div>
-                    <div class="campaign-stat">
-                        <span class="campaign-stat-value" style="color: var(--green)">${c.open_rate || 0}%</span>
-                        <span class="campaign-stat-label">Opens</span>
-                    </div>
-                    <div class="campaign-stat">
-                        <span class="campaign-stat-value" style="color: var(--purple)">${c.click_rate || 0}%</span>
-                        <span class="campaign-stat-label">Clicks</span>
-                    </div>
-                    <div class="campaign-stat">
-                        <span class="campaign-stat-value" style="color: var(--orange)">${c.reply_rate || 0}%</span>
-                        <span class="campaign-stat-label">Replies</span>
-                    </div>
+                    <div class="campaign-stat"><span class="campaign-stat-value" style="color: var(--blue)">${num(c.total_sent || 0)}</span><span class="campaign-stat-label">Sent</span></div>
+                    <div class="campaign-stat"><span class="campaign-stat-value" style="color: var(--green)">${c.open_rate || 0}%</span><span class="campaign-stat-label">Opens</span></div>
+                    <div class="campaign-stat"><span class="campaign-stat-value" style="color: var(--purple)">${c.click_rate || 0}%</span><span class="campaign-stat-label">Clicks</span></div>
+                    <div class="campaign-stat"><span class="campaign-stat-value" style="color: var(--orange)">${c.reply_rate || 0}%</span><span class="campaign-stat-label">Replies</span></div>
                 </div>
                 ${c.steps ? `<div style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">${c.steps.length} step${c.steps.length !== 1 ? 's' : ''} in sequence</div>` : ''}
                 <div class="campaign-actions">
-                    ${c.status === 'draft' ? `<button class="btn btn-sm btn-success" onclick="campaignAction('${c.id || c.campaign_id}', 'activate')">Activate</button>` : ''}
-                    ${c.status === 'active' ? `<button class="btn btn-sm btn-outline" onclick="campaignAction('${c.id || c.campaign_id}', 'pause')">Pause</button>` : ''}
-                    ${c.status === 'paused' ? `<button class="btn btn-sm btn-success" onclick="campaignAction('${c.id || c.campaign_id}', 'activate')">Resume</button>` : ''}
-                    ${c.status === 'active' ? `<button class="btn btn-sm btn-primary" onclick="runCampaign('${c.id || c.campaign_id}')">Run Now</button>` : ''}
+                    <button class="btn btn-sm btn-outline" onclick="openCampaignDetail('${id}')">View</button>
+                    ${c.status === 'draft' ? `<button class="btn btn-sm btn-success" onclick="campaignAction('${id}', 'activate')">Activate</button>` : ''}
+                    ${c.status === 'active' ? `<button class="btn btn-sm btn-outline" onclick="campaignAction('${id}', 'pause')">Pause</button>` : ''}
+                    ${c.status === 'paused' ? `<button class="btn btn-sm btn-success" onclick="campaignAction('${id}', 'activate')">Resume</button>` : ''}
+                    ${c.status === 'active' ? `<button class="btn btn-sm btn-primary" onclick="runCampaign('${id}')">Run Now</button>` : ''}
                 </div>
             </div>
-        `).join('');
+        `;}).join('');
     } catch (e) {
         console.error('Campaigns load error', e);
+    }
+}
+
+// ── Campaign Detail Page ──
+
+let currentCampaignId = null;
+
+async function openCampaignDetail(id) {
+    currentCampaignId = id;
+    navigateTo('campaign-detail');
+}
+
+async function loadCampaignDetail() {
+    const content = document.getElementById('campaignDetailContent');
+    if (!currentCampaignId) {
+        content.innerHTML = '<div class="empty-state" style="padding:60px;text-align:center">No campaign selected. Go back and click View.</div>';
+        return;
+    }
+    content.innerHTML = '<div class="empty-state" style="padding:60px;text-align:center">Loading...</div>';
+    let c, leadsData;
+    try {
+        [c, leadsData] = await Promise.all([
+            api(`/api/campaigns/${currentCampaignId}/full`),
+            api(`/api/campaigns/${currentCampaignId}/target-leads?limit=20`),
+        ]);
+    } catch (e) {
+        content.innerHTML = `<div class="empty-state" style="padding:60px;text-align:center;color:var(--red)">
+            <div style="font-size:14px;margin-bottom:8px;font-weight:600">Failed to load campaign</div>
+            <div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(e.message || String(e))}</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:14px">Campaign ID: <code>${escapeHtml(currentCampaignId)}</code></div>
+        </div>`;
+        return;
+    }
+    try {
+
+        const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        const sendDays = (c.sending_days || []).map(d => dayNames[d]).join(', ') || '—';
+        const tags = (c.target_tags || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join(' ') || '<span style="color:var(--text-muted)">none (all leads)</span>';
+
+        const actionBtns = `
+            ${c.status === 'draft' ? `<button class="btn btn-success" onclick="campaignAction('${c.id}', 'activate'); setTimeout(loadCampaignDetail, 400)">Activate</button>` : ''}
+            ${c.status === 'active' ? `<button class="btn btn-outline" onclick="campaignAction('${c.id}', 'pause'); setTimeout(loadCampaignDetail, 400)">Pause</button>` : ''}
+            ${c.status === 'paused' ? `<button class="btn btn-success" onclick="campaignAction('${c.id}', 'activate'); setTimeout(loadCampaignDetail, 400)">Resume</button>` : ''}
+            ${c.status === 'active' ? `<button class="btn btn-primary" onclick="runCampaign('${c.id}')">Run Now</button>` : ''}
+            <button class="btn btn-outline btn-sm" onclick="duplicateCampaignFromDetail('${c.id}')">Duplicate</button>
+        `;
+
+        const stepsHtml = c.steps.map(step => {
+            // Strip HTML for preview
+            const preview = (step.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 350);
+            return `
+                <div class="cd-step">
+                    <div class="cd-step-header">
+                        <div class="cd-step-meta">
+                            <span class="cd-step-badge">Step ${step.step_order}</span>
+                            ${step.delay_days ? `<span class="cd-step-condition">+${step.delay_days}d delay</span>` : '<span class="cd-step-condition">immediate</span>'}
+                            <span class="cd-step-condition">if: ${step.send_if}</span>
+                        </div>
+                        <div class="cd-step-actions">
+                            <button class="btn btn-sm btn-outline" onclick="previewStep('${c.id}', '${step.id}')">Preview</button>
+                            <button class="btn btn-sm btn-outline" onclick="openEditStep('${c.id}', '${step.id}')">Edit</button>
+                            ${c.steps.length > 1 ? `<button class="btn btn-sm btn-outline" onclick="deleteStep('${c.id}', '${step.id}', ${step.step_order})">Delete</button>` : ''}
+                        </div>
+                    </div>
+                    <div class="cd-step-subject">📧 ${escapeHtml(step.subject || '(no subject)')}</div>
+                    <div class="cd-step-body-preview">${escapeHtml(preview)}${preview.length >= 350 ? '...' : ''}</div>
+                    <div class="cd-step-stats">
+                        <span><strong>${num(step.stats.sent)}</strong> sent</span>
+                        <span><strong>${step.stats.open_rate}%</strong> opens (${step.stats.opened})</span>
+                        <span><strong>${step.stats.reply_rate}%</strong> replies (${step.stats.replied})</span>
+                        <span>clicks: <strong>${step.stats.clicked}</strong></span>
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        const leadsHtml = leadsData.leads.length ? `
+            <table class="data-table">
+                <thead><tr><th>Email</th><th>Name</th><th>Company</th><th>Title</th><th>Status</th><th>Score</th></tr></thead>
+                <tbody>
+                    ${leadsData.leads.map(l => `
+                        <tr>
+                            <td><strong>${escapeHtml(l.email)}</strong></td>
+                            <td>${escapeHtml([l.first_name, l.last_name].filter(Boolean).join(' ') || '-')}</td>
+                            <td>${escapeHtml(l.company || '-')}</td>
+                            <td>${escapeHtml(l.title || '-')}</td>
+                            <td><span class="badge badge-${l.status}">${l.status}</span></td>
+                            <td>${l.score || 0}</td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        ` : '<div class="cd-leads-empty">No matching leads (none with these tags + statuses)</div>';
+
+        content.innerHTML = `
+            <div class="cd-top">
+                <div class="cd-top-row">
+                    <div style="flex:1; min-width:0">
+                        <div class="cd-name">${escapeHtml(c.name)}</div>
+                        ${c.description ? `<div class="cd-desc">${escapeHtml(c.description)}</div>` : ''}
+                    </div>
+                    <div style="display:flex; align-items:center; gap:10px; flex-shrink:0">
+                        <span class="badge badge-${c.status}" style="font-size:13px; padding:4px 12px">${c.status}</span>
+                        ${actionBtns}
+                    </div>
+                </div>
+                <div class="cd-meta">
+                    <span><span style="color:var(--text-muted)">Type:</span> <strong>${c.campaign_type}</strong></span>
+                    <span><span style="color:var(--text-muted)">Timezone:</span> <strong>${c.timezone}</strong></span>
+                    <span><span style="color:var(--text-muted)">Window:</span> <strong>${c.sending_window_start} – ${c.sending_window_end}</strong></span>
+                    <span><span style="color:var(--text-muted)">Days:</span> <strong>${sendDays}</strong></span>
+                    <span><span style="color:var(--text-muted)">Tags:</span> ${tags}</span>
+                    <span><span style="color:var(--text-muted)">Created:</span> ${timeAgo(c.created_at)}</span>
+                </div>
+            </div>
+
+            <div class="cd-stats-grid">
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--blue)">${num(c.stats.total_sent)}</span><span class="cd-stat-label">Sent</span></div>
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--green)">${c.stats.open_rate}%</span><span class="cd-stat-label">Open Rate</span></div>
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--purple)">${c.stats.click_rate}%</span><span class="cd-stat-label">Click Rate</span></div>
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--orange)">${c.stats.reply_rate}%</span><span class="cd-stat-label">Reply Rate</span></div>
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--red)">${c.stats.bounced}</span><span class="cd-stat-label">Bounced</span></div>
+                <div class="cd-stat"><span class="cd-stat-value" style="color: var(--text-muted)">${c.stats.failed}</span><span class="cd-stat-label">Failed</span></div>
+            </div>
+
+            <div class="cd-section">
+                <div class="cd-section-header">
+                    <h3>Email Sequence (${c.steps.length} step${c.steps.length !== 1 ? 's' : ''})</h3>
+                </div>
+                <div class="cd-section-body">${stepsHtml}</div>
+            </div>
+
+            <div class="cd-section">
+                <div class="cd-section-header">
+                    <h3>Target Leads</h3>
+                    <span style="font-size:12px; color:var(--text-secondary)"><strong>${num(leadsData.total)}</strong> matching leads (showing ${leadsData.leads.length})</span>
+                </div>
+                <div class="cd-section-body" style="padding:0">
+                    ${leadsHtml}
+                </div>
+            </div>
+        `;
+    } catch (renderErr) {
+        console.error('Render error:', renderErr);
+        content.innerHTML = `<div class="empty-state" style="padding:60px;text-align:center;color:var(--red)">
+            <div style="font-size:14px;margin-bottom:8px;font-weight:600">Render error</div>
+            <div style="font-size:13px;color:var(--text-secondary);font-family:monospace;text-align:left;max-width:600px;margin:8px auto;background:var(--bg-hover);padding:10px;border-radius:6px">${escapeHtml(renderErr.message || String(renderErr))}\n${escapeHtml((renderErr.stack || '').split('\n').slice(0, 4).join('\n'))}</div>
+        </div>`;
+    }
+}
+
+async function openEditStep(campaignId, stepId) {
+    try {
+        const c = await api(`/api/campaigns/${campaignId}/full`);
+        const step = c.steps.find(s => s.id === stepId);
+        if (!step) return;
+        const form = document.getElementById('editStepForm');
+        form.campaign_id.value = campaignId;
+        form.step_id.value = stepId;
+        form.subject.value = step.subject || '';
+        form.body_html.value = step.body_html || '';
+        form.delay_days.value = step.delay_days || 0;
+        form.send_if.value = step.send_if || 'always';
+        document.getElementById('editStepTitle').textContent = `Edit Step ${step.step_order}`;
+        showModal('editStepModal');
+    } catch (e) {
+        toast(e.message, 'error');
+    }
+}
+
+async function submitEditStep(e) {
+    e.preventDefault();
+    const form = e.target;
+    const data = Object.fromEntries(new FormData(form));
+    const cid = data.campaign_id;
+    const sid = data.step_id;
+    const body = {
+        subject: data.subject,
+        body_html: data.body_html,
+        delay_days: parseInt(data.delay_days),
+        send_if: data.send_if,
+    };
+    try {
+        await api(`/api/campaigns/${cid}/steps/${sid}`, {
+            method: 'PATCH',
+            body: JSON.stringify(body),
+        });
+        toast('Step updated', 'success');
+        hideModal('editStepModal');
+        loadCampaignDetail();
+    } catch (err) {
+        toast(`Error: ${err.message}`, 'error');
+    }
+}
+
+async function deleteStep(campaignId, stepId, stepOrder) {
+    if (!confirm(`Delete step ${stepOrder}? This cannot be undone.`)) return;
+    try {
+        await api(`/api/campaigns/${campaignId}/steps/${stepId}`, { method: 'DELETE' });
+        toast(`Step ${stepOrder} deleted`, 'success');
+        loadCampaignDetail();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+}
+
+// ── Email Preview ──
+
+let previewState = { subject: '', body_html: '', body_text: '', stepLabel: '' };
+
+async function previewStep(campaignId, stepId) {
+    try {
+        const c = await api(`/api/campaigns/${campaignId}/full`);
+        const step = c.steps.find(s => s.id === stepId);
+        if (!step) return;
+        previewState = {
+            subject: step.subject || '',
+            body_html: step.body_html || '',
+            body_text: step.body_text || '',
+            stepLabel: `${escapeHtml(c.name)} — Step ${step.step_order}`,
+        };
+        await openPreview();
+    } catch (e) {
+        toast(`Preview error: ${e.message}`, 'error');
+    }
+}
+
+async function previewFromEditModal() {
+    const form = document.getElementById('editStepForm');
+    previewState = {
+        subject: form.subject.value,
+        body_html: form.body_html.value,
+        body_text: '',
+        stepLabel: 'Live preview (unsaved edits)',
+    };
+    await openPreview();
+}
+
+async function openPreview() {
+    document.getElementById('previewModalTitle').textContent = 'Email Preview · ' + previewState.stepLabel;
+
+    // Load lead options if not already populated
+    const sel = document.getElementById('previewLeadSelect');
+    if (sel.options.length <= 1) {
+        try {
+            const leads = await api('/api/leads?limit=20');
+            for (const l of leads) {
+                const opt = document.createElement('option');
+                opt.value = l.id;
+                opt.textContent = `${l.first_name || ''} ${l.last_name || ''}`.trim() + ` · ${l.company || l.email}`;
+                sel.appendChild(opt);
+            }
+        } catch (e) {}
+    }
+
+    showModal('previewEmailModal');
+    refreshPreview();
+}
+
+async function refreshPreview() {
+    const leadId = document.getElementById('previewLeadSelect').value;
+    const body = {
+        subject: previewState.subject,
+        body_html: previewState.body_html,
+        body_text: previewState.body_text || null,
+    };
+    if (leadId) body.lead_id = leadId;
+
+    try {
+        const result = await api('/api/preview', {
+            method: 'POST',
+            body: JSON.stringify(body),
+        });
+
+        document.getElementById('previewSubject').textContent = result.subject || '';
+        document.getElementById('previewFrom').textContent = result.from || '';
+        document.getElementById('previewTo').textContent = result.to || (leadId ? '(selected lead)' : 'jane@acme.com');
+
+        // Headers
+        const hdrs = result.headers || {};
+        document.getElementById('previewHeaders').textContent =
+            `List-Unsubscribe: ${hdrs['List-Unsubscribe'] || '(none)'}`;
+
+        // Warnings
+        const warningsEl = document.getElementById('previewWarnings');
+        const warnings = result.warnings || [];
+        if (warnings.length) {
+            warningsEl.innerHTML = warnings.map(w => `<div class="preview-warning">${escapeHtml(w)}</div>`).join('');
+        } else {
+            warningsEl.innerHTML = '<div class="preview-warnings-empty">✓ No deliverability warnings</div>';
+        }
+
+        // Body in sandboxed iframe
+        const iframe = document.getElementById('previewBody');
+        const doc = iframe.contentDocument || iframe.contentWindow.document;
+        doc.open();
+        doc.write(`<!doctype html><html><head><base target="_blank"><style>body{font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#222;padding:18px;margin:0;background:white}img{max-width:100%}a{color:#1a73e8}</style></head><body>${result.body_html || ''}</body></html>`);
+        doc.close();
+        setTimeout(() => {
+            try {
+                const h = doc.body.scrollHeight + 30;
+                iframe.style.height = Math.max(h, 380) + 'px';
+            } catch (e) {}
+        }, 80);
+    } catch (e) {
+        toast(`Preview error: ${e.message}`, 'error');
+    }
+}
+
+async function duplicateCampaignFromDetail(campaignId) {
+    const newName = prompt('Name for the duplicate:', '');
+    try {
+        const params = newName ? `?new_name=${encodeURIComponent(newName)}` : '';
+        const res = await api(`/api/campaigns/${campaignId}/duplicate${params}`, { method: 'POST' });
+        toast('Campaign duplicated', 'success');
+        currentCampaignId = res.id;
+        loadCampaignDetail();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
     }
 }
 
@@ -866,14 +1257,23 @@ async function campaignAction(id, action) {
     }
 }
 
-async function runCampaign(id) {
+async function runCampaign(id, force = false) {
     toast('Running campaign...', 'info');
     try {
-        const data = await api(`/api/campaigns/${id}/run`, { method: 'POST' });
+        const url = `/api/campaigns/${id}/run${force ? '?force=true' : ''}`;
+        const data = await api(url, { method: 'POST' });
         const results = data.results || [];
         const totalSent = results.reduce((s, r) => s + (r.sent || 0), 0);
+        const skipped = results.find(r => r.skipped);
+        if (skipped && !force) {
+            const ok = confirm(`Skipped: ${skipped.reason}\n\nForce-send anyway? (Will send outside the configured schedule.)`);
+            if (ok) return runCampaign(id, true);
+            toast(`Skipped — ${skipped.reason}`, 'info');
+            return;
+        }
         toast(`Campaign executed: ${totalSent} emails sent`, 'success');
         loadCampaigns();
+        if (currentPage === 'campaign-detail') loadCampaignDetail();
     } catch (e) {
         toast(`Failed: ${e.message}`, 'error');
     }
@@ -1165,12 +1565,33 @@ function timeAgo(dateStr) {
 
 // ── Init ──
 
+function routeFromHash() {
+    const hash = location.hash.replace(/^#\//, '');
+    if (!hash) return;
+    const [page, ...rest] = hash.split('/');
+    if (page === 'campaign' && rest[0]) {
+        currentCampaignId = rest[0];
+        navigateTo('campaign-detail');
+    } else if (page) {
+        // Validate page name exists
+        if (document.getElementById(`page-${page}`)) {
+            navigateTo(page);
+        }
+    }
+}
+
+window.addEventListener('hashchange', routeFromHash);
+
 (async function init() {
     await loadCurrentUser();
     await loadWorkspaces();
-    loadDashboard();
+    // Pick page from URL hash, fall back to dashboard
+    if (location.hash) {
+        routeFromHash();
+    } else {
+        loadDashboard();
+    }
     refreshInboxBadge();
-    // Refresh inbox badge every 60s
     setInterval(refreshInboxBadge, 60000);
 })();
 

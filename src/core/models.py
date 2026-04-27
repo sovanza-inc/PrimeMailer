@@ -37,6 +37,11 @@ class Workspace(Base):
     unsubscribe_footer_html = Column(Text)  # custom footer; {{unsubscribe_link}} gets replaced
     domain_send_limit_per_hour = Column(Integer, default=20)  # emails/hour to same recipient domain
 
+    # ── Tracking toggles (off improves inbox placement during warmup) ──
+    enable_open_tracking = Column(Boolean, default=True)
+    enable_click_tracking = Column(Boolean, default=True)
+    plain_text_only = Column(Boolean, default=False)  # send text/plain only, no HTML
+
     # ── Integrations ──
     webhook_url = Column(String)  # Outgoing webhook for events (reply, click, bounce)
     webhook_secret = Column(String)  # HMAC secret for webhook verification
@@ -74,6 +79,14 @@ class EmailAccount(Base):
     emails_sent_this_hour = Column(Integer, default=0)
     last_sent_at = Column(DateTime)
     last_reset_date = Column(String)  # YYYY-MM-DD for daily counter reset
+
+    # ── Warmup ──
+    # Sender warmup tracking (when warmup STARTED for this account; drives ramp)
+    warmup_started_at = Column(DateTime)
+    warmup_enabled = Column(Boolean, default=True)  # send warmup mail from this account
+    # Recipient role — Gmail/Outlook accounts the user controls, used as warmup destination
+    is_warmup_recipient = Column(Boolean, default=False)
+
     created_at = Column(DateTime, default=utcnow)
 
     workspace = relationship("Workspace", back_populates="email_accounts")
@@ -88,6 +101,10 @@ class Lead(Base):
     id = Column(String, primary_key=True, default=gen_id)
     workspace_id = Column(String, ForeignKey("workspaces.id"), nullable=False, index=True)
     email = Column(String, nullable=False)
+    # validation_status: valid | invalid | risky | unknown | (None = not checked)
+    validation_status = Column(String, index=True)
+    validation_reason = Column(String)
+    validation_checked_at = Column(DateTime)
     first_name = Column(String)
     last_name = Column(String)
     company = Column(String)
@@ -272,6 +289,14 @@ class Reply(Base):
     is_archived = Column(Boolean, default=False)
     is_starred = Column(Boolean, default=False)
     sentiment = Column(String)  # positive | neutral | negative | unknown
+
+    # AI-drafted reply (sits in DB until user approves)
+    ai_classification = Column(String)  # positive | interested | objection | not_interested | unsubscribe | question | spam | other
+    ai_draft_subject = Column(String)
+    ai_draft_body_html = Column(Text)
+    ai_drafted_at = Column(DateTime)
+    ai_draft_sent = Column(Boolean, default=False)
+    ai_action = Column(String)  # what AI recommended: send_draft | auto_unsubscribe | escalate | ignore
 
     received_at = Column(DateTime, index=True)
     created_at = Column(DateTime, default=utcnow)

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PrimeEmails</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=5">
+    <link rel="stylesheet" href="/static/css/style.css?v=15">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
@@ -240,12 +240,12 @@
                             <thead>
                                 <tr>
                                     <th>Email</th>
+                                    <th>Role</th>
                                     <th>Provider</th>
                                     <th>Status</th>
-                                    <th>Health</th>
+                                    <th>Warmup</th>
                                     <th>Sent Today</th>
                                     <th>Daily Limit</th>
-                                    <th>Remaining</th>
                                     <th>Actions</th>
                                 </tr>
                             </thead>
@@ -354,6 +354,19 @@
                     </button>
                 </div>
                 <div class="campaigns-grid" id="campaignsGrid"></div>
+            </div>
+
+            <!-- Campaign Detail Page -->
+            <div class="page" id="page-campaign-detail">
+                <div class="campaign-detail-header">
+                    <button class="btn btn-outline btn-sm" onclick="navigateTo('campaigns')">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+                        Back to Campaigns
+                    </button>
+                </div>
+                <div id="campaignDetailContent">
+                    <div class="empty-state" style="padding:60px;text-align:center">Loading...</div>
+                </div>
             </div>
 
             <!-- Analytics Page -->
@@ -479,6 +492,29 @@
                                     <p style="font-size:11px;color:var(--text-muted);margin-top:4px">Max emails/hour to one recipient domain (e.g. gmail.com).</p>
                                 </div>
                             </div>
+                            <div class="form-row">
+                                <div class="form-group">
+                                    <label class="toggle-label">
+                                        <input type="checkbox" name="enable_open_tracking">
+                                        <span>Open tracking pixel</span>
+                                    </label>
+                                    <p style="font-size:11px;color:var(--text-muted);margin-top:4px">1×1 image to detect opens. <strong>Adds spam-trigger weight</strong> — turn off during warmup.</p>
+                                </div>
+                                <div class="form-group">
+                                    <label class="toggle-label">
+                                        <input type="checkbox" name="enable_click_tracking">
+                                        <span>Click tracking redirect</span>
+                                    </label>
+                                    <p style="font-size:11px;color:var(--text-muted);margin-top:4px">Wraps every link with redirect URL. <strong>Higher spam weight than opens</strong> — most cold-email pros leave this off.</p>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label class="toggle-label">
+                                    <input type="checkbox" name="plain_text_only">
+                                    <span>Plain text only (no HTML)</span>
+                                </label>
+                                <p style="font-size:11px;color:var(--text-muted);margin-top:4px"><strong>Strongest deliverability lever during warmup.</strong> Sends a single <code>text/plain</code> MIME — no HTML, no images, no styling. Recipients see your email exactly as a friend would write it. Spintax + variables still work; HTML in your campaign bodies is auto-stripped on send.</p>
+                            </div>
 
                             <h4 style="margin:24px 0 12px;color:var(--text-secondary);font-size:13px;text-transform:uppercase;letter-spacing:0.5px">Integrations</h4>
                             <div class="form-row">
@@ -597,6 +633,13 @@
                             <label>IMAP Port</label>
                             <input type="number" name="imap_port" value="993">
                         </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="toggle-label">
+                            <input type="checkbox" name="is_warmup_recipient">
+                            <span>Use this account as a <strong>warmup recipient</strong> (Gmail/Outlook you control)</span>
+                        </label>
+                        <p style="font-size:11px;color:var(--text-muted);margin-top:4px">Tick this for personal Gmail/Outlook accounts you'll use to <strong>receive</strong> warmup mail. The system will auto-move messages from spam to inbox, mark them important, and reply — building real reputation with Gmail/Yahoo. These accounts will NOT send any campaign emails.</p>
                     </div>
                     <div class="form-actions">
                         <button type="button" class="btn btn-outline" onclick="hideModal('addAccountModal')">Cancel</button>
@@ -820,6 +863,101 @@
         </div>
     </div>
 
+    <!-- Email Preview Modal -->
+    <div class="modal-overlay" id="previewEmailModal">
+        <div class="modal modal-lg">
+            <div class="modal-header">
+                <h2 id="previewModalTitle">Email Preview</h2>
+                <button class="modal-close" onclick="hideModal('previewEmailModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="preview-controls">
+                    <label>Render with lead:</label>
+                    <select id="previewLeadSelect" onchange="refreshPreview()">
+                        <option value="">Sample lead (Jane Doe / Acme Corp)</option>
+                    </select>
+                    <button class="btn btn-sm btn-outline" onclick="refreshPreview()">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                        Re-spin
+                    </button>
+                </div>
+
+                <div id="previewWarnings"></div>
+
+                <div class="preview-meta">
+                    <div class="preview-meta-row">
+                        <span class="preview-meta-label">From:</span>
+                        <span id="previewFrom">—</span>
+                    </div>
+                    <div class="preview-meta-row">
+                        <span class="preview-meta-label">To:</span>
+                        <span id="previewTo">—</span>
+                    </div>
+                    <div class="preview-meta-row">
+                        <span class="preview-meta-label">Subject:</span>
+                        <span id="previewSubject" style="font-weight:600;color:var(--text-primary)">—</span>
+                    </div>
+                    <div class="preview-meta-row" style="margin-top:6px;font-size:11px;color:var(--text-muted)">
+                        <span class="preview-meta-label">Headers:</span>
+                        <code id="previewHeaders" style="font-size:11px"></code>
+                    </div>
+                </div>
+
+                <div class="preview-body-wrapper">
+                    <iframe id="previewBody" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit Step Modal -->
+    <div class="modal-overlay" id="editStepModal">
+        <div class="modal modal-lg">
+            <div class="modal-header">
+                <h2 id="editStepTitle">Edit Step</h2>
+                <button class="modal-close" onclick="hideModal('editStepModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <form id="editStepForm" onsubmit="submitEditStep(event)">
+                    <input type="hidden" name="campaign_id">
+                    <input type="hidden" name="step_id">
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label>Delay (days after previous step)</label>
+                            <input type="number" name="delay_days" min="0" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Send If</label>
+                            <select name="send_if">
+                                <option value="always">Always</option>
+                                <option value="no_reply">No Reply</option>
+                                <option value="no_open">No Open</option>
+                                <option value="opened">Opened</option>
+                                <option value="clicked">Clicked</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Subject Line</label>
+                        <input type="text" name="subject" required>
+                    </div>
+                    <div class="form-group">
+                        <label>Email Body (HTML — supports {{first_name}}, {{company}}, spintax {a|b|c})</label>
+                        <textarea name="body_html" rows="12" required style="font-family: monospace; font-size: 12px;"></textarea>
+                    </div>
+                    <div class="form-actions">
+                        <button type="button" class="btn btn-outline" onclick="hideModal('editStepModal')">Cancel</button>
+                        <button type="button" class="btn btn-outline" onclick="previewFromEditModal()">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                            Preview
+                        </button>
+                        <button type="submit" class="btn btn-primary">Save</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
     <!-- Change Password Modal -->
     <div class="modal-overlay" id="changePasswordModal">
         <div class="modal">
@@ -850,6 +988,6 @@
     <!-- Toast Notifications -->
     <div class="toast-container" id="toastContainer"></div>
 
-    <script src="/static/js/app.js?v=5"></script>
+    <script src="/static/js/app.js?v=15"></script>
 </body>
 </html>

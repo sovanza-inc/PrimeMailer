@@ -140,6 +140,49 @@ def inject_footer_if_missing(
 # ─────────────────────────────────────────────────────────────
 
 EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
+
+
+# ─────────────────────────────────────────────────────────────
+# HTML → Plain text conversion (for plain-text-only mode)
+# ─────────────────────────────────────────────────────────────
+
+def html_to_text(html: str) -> str:
+    """Convert HTML email body to clean plain text.
+
+    Preserves paragraph breaks and converts links to 'text (url)' format.
+    """
+    if not html:
+        return ""
+    import html as _h
+
+    text = html
+    # Block elements → newlines
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p\s*>\s*<p[^>]*>", "\n\n", text, flags=re.I)
+    text = re.sub(r"<p[^>]*>", "", text, flags=re.I)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"</li\s*>\s*<li[^>]*>", "\n• ", text, flags=re.I)
+    text = re.sub(r"<li[^>]*>", "• ", text, flags=re.I)
+    text = re.sub(r"</li\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"</?(ul|ol|div|table|tr|td|h[1-6])[^>]*>", "\n", text, flags=re.I)
+
+    # Links: <a href="X">Y</a> → "Y (X)" or just X if Y == X or empty
+    def _link(m):
+        href = m.group(1).strip()
+        inner = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if not inner or inner == href:
+            return href
+        return f"{inner} ({href})"
+    text = re.sub(r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', _link, text, flags=re.I | re.DOTALL)
+
+    # Strip remaining tags
+    text = re.sub(r"<[^>]+>", "", text)
+    # Decode entities
+    text = _h.unescape(text)
+    # Collapse whitespace
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 ROLE_PREFIXES = {
     "admin", "info", "support", "sales", "noreply", "no-reply", "contact",
     "hello", "hi", "team", "office", "help", "service", "billing", "abuse",

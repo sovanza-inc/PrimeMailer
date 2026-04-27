@@ -17,13 +17,16 @@ from sqlalchemy.orm import Session
 from src.core.models import EmailAccount, EmailLog, Lead, Suppression, Workspace, utcnow
 from src.core.deliverability import (
     expand_spintax, inject_footer_if_missing, validate_syntax,
-    has_mx_record, DomainRateLimiter,
+    has_mx_record, DomainRateLimiter, html_to_text,
 )
+from src.core.tracking import TrackingManager
 
 logger = logging.getLogger("prime_emails.sender")
 
 DELAY_BETWEEN_EMAILS = int(os.getenv("DELAY_BETWEEN_EMAILS_SEC", "15"))
 DEFAULT_TRACKING_DOMAIN = os.getenv("TRACKING_DOMAIN", "https://primemailer.sovanza.net")
+ENABLE_OPEN_TRACKING = os.getenv("ENABLE_OPEN_TRACKING", "true").lower() == "true"
+ENABLE_CLICK_TRACKING = os.getenv("ENABLE_CLICK_TRACKING", "true").lower() == "true"
 
 
 class AccountRotator:
@@ -141,35 +144,38 @@ class EmailSender:
         body_text: str | None = None,
         tracking_pixel: str | None = None,
         tracking_id: str | None = None,
-    ) -> MIMEMultipart:
+        plain_text_only: bool = False,
+    ) -> MIMEText | MIMEMultipart:
         """Build a MIME email message with RFC 8058 unsubscribe headers."""
+
+        # Common headers (set on whichever container we end up using)
+        def _set_headers(m):
+            m["From"] = formataddr((account.display_name, account.email))
+            m["To"] = to_email
+            m["Subject"] = subject
+            m["Message-ID"] = make_msgid(domain=account.email.split("@")[1])
+            m["X-Mailer"] = "PrimeMailer/1.0"
+            if tracking_id:
+                unsub_url = self._unsubscribe_link(tracking_id)
+                mailto = self._mailto_unsubscribe()
+                unsub_targets = [f"<{unsub_url}>"]
+                if mailto:
+                    unsub_targets.append(f"<{mailto}>")
+                m["List-Unsubscribe"] = ", ".join(unsub_targets)
+                m["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+
+        if plain_text_only:
+            # Single text/plain MIME — no HTML alternative at all
+            msg = MIMEText(body_text or "", "plain", "utf-8")
+            _set_headers(msg)
+            return msg
+
         msg = MIMEMultipart("alternative")
-        msg["From"] = formataddr((account.display_name, account.email))
-        msg["To"] = to_email
-        msg["Subject"] = subject
-        msg["Message-ID"] = make_msgid(domain=account.email.split("@")[1])
-        msg["X-Mailer"] = "PrimeMailer/1.0"
-
-        # ── RFC 8058 List-Unsubscribe headers (required by Gmail/Yahoo bulk senders) ──
-        if tracking_id:
-            unsub_url = self._unsubscribe_link(tracking_id)
-            mailto = self._mailto_unsubscribe()
-            unsub_targets = [f"<{unsub_url}>"]
-            if mailto:
-                unsub_targets.append(f"<{mailto}>")
-            msg["List-Unsubscribe"] = ", ".join(unsub_targets)
-            msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
-
-        # Plain text fallback
+        _set_headers(msg)
         if body_text:
             msg.attach(MIMEText(body_text, "plain", "utf-8"))
-
-        # HTML body with optional tracking pixel
-        html = body_html
-        if tracking_pixel:
-            html += tracking_pixel
+        html = body_html + (tracking_pixel or "")
         msg.attach(MIMEText(html, "html", "utf-8"))
-
         return msg
 
     def _failed_log(self, to_email, subject, error, campaign_id, campaign_step_id, lead_id) -> EmailLog:
@@ -268,11 +274,52 @@ class EmailSender:
                 custom_footer_html=custom_footer,
             )
 
-        # ── 8. Build MIME with proper headers ──
-        msg = self._build_message(
-            account, to_email, rendered_subject, rendered_html, rendered_text,
-            tracking_pixel, tracking_id=log.tracking_id,
-        )
+        # ── Determine tracking flags (workspace > env default) ──
+        ws_click = (self._workspace.enable_click_tracking
+                    if self._workspace and self._workspace.enable_click_tracking is not None
+                    else ENABLE_CLICK_TRACKING)
+        ws_open = (self._workspace.enable_open_tracking
+                   if self._workspace and self._workspace.enable_open_tracking is not None
+                   else ENABLE_OPEN_TRACKING)
+
+        # ── 7b. Rewrite links for click tracking ──
+        if ws_click and rendered_html:
+            base = self._tracking_base()
+            import re as _re
+            def _wrap_href(m):
+                url = m.group(1)
+                if "unsubscribe" in url.lower() or "track/" in url.lower():
+                    return m.group(0)
+                from urllib.parse import quote
+                return f'href="{base}/track/click/{log.tracking_id}?url={quote(url)}"'
+            rendered_html = _re.sub(r'href="([^"]+)"', _wrap_href, rendered_html)
+
+        # ── 7c. Build open-tracking pixel (auto unless caller explicitly passed one) ──
+        auto_pixel = ""
+        if ws_open and not tracking_pixel:
+            auto_pixel = (
+                f'<img src="{self._tracking_base()}/track/open/{log.tracking_id}" '
+                f'width="1" height="1" alt="" style="display:none;border:0" />'
+            )
+
+        # ── 8. Build MIME — text-only or multipart ──
+        plain_text_only = bool(self._workspace and self._workspace.plain_text_only)
+        if plain_text_only:
+            # Convert HTML to clean plain text + add simple unsub line if not present
+            text_body = html_to_text(rendered_html)
+            if "unsubscribe" not in text_body.lower():
+                unsub_link = self._unsubscribe_link(log.tracking_id)
+                text_body = f"{text_body}\n\n--\nUnsubscribe: {unsub_link}"
+            msg = self._build_message(
+                account, to_email, rendered_subject, "", text_body,
+                None, tracking_id=log.tracking_id, plain_text_only=True,
+            )
+            log.body_preview = text_body[:200]
+        else:
+            msg = self._build_message(
+                account, to_email, rendered_subject, rendered_html, rendered_text,
+                tracking_pixel or auto_pixel, tracking_id=log.tracking_id,
+            )
         log.message_id = msg["Message-ID"]
         self.db.commit()
 

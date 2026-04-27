@@ -15,7 +15,7 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
 from src.core.database import get_db, init_db
-from src.core.models import EmailAccount, Lead, Campaign, CampaignStep, Workspace, User
+from src.core.models import EmailAccount, Lead, Campaign, CampaignStep, Workspace, User, utcnow
 from src.core.sender import EmailSender
 from src.core.leads import LeadManager
 from src.core.campaigns import CampaignManager
@@ -114,12 +114,15 @@ class AccountCreate(BaseModel):
     provider: str = "google"
     daily_limit: int = 400
     hourly_limit: int = 50
+    is_warmup_recipient: bool = False  # if True: only used as warmup destination, not for outbound
 
 class AccountUpdate(BaseModel):
     display_name: Optional[str] = None
     is_active: Optional[bool] = None
     daily_limit: Optional[int] = None
     hourly_limit: Optional[int] = None
+    is_warmup_recipient: Optional[bool] = None
+    warmup_enabled: Optional[bool] = None
 
 class CampaignCreate(BaseModel):
     name: str
@@ -179,6 +182,9 @@ class WorkspaceUpdate(BaseModel):
     tracking_domain: Optional[str] = None
     unsubscribe_footer_html: Optional[str] = None
     domain_send_limit_per_hour: Optional[int] = None
+    enable_open_tracking: Optional[bool] = None
+    enable_click_tracking: Optional[bool] = None
+    plain_text_only: Optional[bool] = None
     webhook_url: Optional[str] = None
     webhook_secret: Optional[str] = None
     calendar_link: Optional[str] = None
@@ -268,6 +274,9 @@ def list_workspaces(db: Session = Depends(get_db)):
             "tracking_domain": w.tracking_domain,
             "unsubscribe_footer_html": w.unsubscribe_footer_html,
             "domain_send_limit_per_hour": w.domain_send_limit_per_hour,
+            "enable_open_tracking": w.enable_open_tracking,
+            "enable_click_tracking": w.enable_click_tracking,
+            "plain_text_only": w.plain_text_only,
             "webhook_url": w.webhook_url,
             "calendar_link": w.calendar_link,
             "created_at": str(w.created_at),
@@ -289,6 +298,9 @@ def get_workspace(workspace_id: str, db: Session = Depends(get_db)):
         "tracking_domain": w.tracking_domain,
         "unsubscribe_footer_html": w.unsubscribe_footer_html,
         "domain_send_limit_per_hour": w.domain_send_limit_per_hour,
+        "enable_open_tracking": w.enable_open_tracking,
+        "enable_click_tracking": w.enable_click_tracking,
+        "plain_text_only": w.plain_text_only,
         "webhook_url": w.webhook_url,
         "webhook_secret": w.webhook_secret,
         "calendar_link": w.calendar_link,
@@ -375,6 +387,10 @@ def list_accounts(db: Session = Depends(get_db), workspace_id: str = Depends(get
             "provider": a.provider, "is_active": a.is_active,
             "daily_limit": a.daily_limit, "sent_today": a.emails_sent_today,
             "remaining": a.daily_limit - a.emails_sent_today,
+            "warmup_score": a.warmup_score,
+            "warmup_started_at": str(a.warmup_started_at) if a.warmup_started_at else None,
+            "warmup_enabled": a.warmup_enabled,
+            "is_warmup_recipient": a.is_warmup_recipient,
         }
         for a in accounts
     ]
@@ -474,6 +490,38 @@ def score_all_leads(db: Session = Depends(get_db), workspace_id: str = Depends(g
     return {"scored": mgr.score_all_leads()}
 
 
+@app.post("/api/leads/validate-batch", tags=["Leads"])
+async def validate_leads_batch(
+    limit: int = 500,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    """Run SMTP-level mailbox validation on unverified leads in this workspace."""
+    from src.routines.validate_leads import run as run_validation
+    summary = await run_validation(workspace_id=workspace_id, limit=limit)
+    return summary
+
+
+@app.get("/api/leads/validation-stats", tags=["Leads"])
+def validation_stats(
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    from sqlalchemy import func
+    rows = (
+        db.query(Lead.validation_status, func.count(Lead.id))
+        .filter(Lead.workspace_id == workspace_id)
+        .group_by(Lead.validation_status)
+        .all()
+    )
+    out = {"valid": 0, "invalid": 0, "risky": 0, "unknown": 0, "unverified": 0}
+    for status, count in rows:
+        if status is None:
+            out["unverified"] = count
+        elif status in out:
+            out[status] = count
+    out["total"] = sum(out.values())
+    return out
+
+
 # ──────────────────────────────────────────────
 # Suppressions (workspace-scoped)
 # ──────────────────────────────────────────────
@@ -536,6 +584,178 @@ def get_campaign(
     return CampaignManager(db, workspace_id).get_campaign_stats(campaign_id)
 
 
+@app.get("/api/campaigns/{campaign_id}/full", tags=["Campaigns"])
+def get_campaign_full(
+    campaign_id: str,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    """Full campaign details including step bodies and per-step stats."""
+    from src.core.models import EmailLog
+    mgr = CampaignManager(db, workspace_id)
+    c = mgr.get_campaign(campaign_id)
+    if not c:
+        raise HTTPException(404, "Campaign not found")
+
+    logs = db.query(EmailLog).filter(EmailLog.campaign_id == campaign_id).all()
+    sent = [l for l in logs if l.status == "sent"]
+
+    def step_stats(step_id):
+        s = [l for l in sent if l.campaign_step_id == step_id]
+        n = len(s)
+        return {
+            "sent": n,
+            "opened": sum(1 for l in s if l.opened),
+            "clicked": sum(1 for l in s if l.clicked),
+            "replied": sum(1 for l in s if l.replied),
+            "open_rate": round(sum(1 for l in s if l.opened) / n * 100, 1) if n else 0,
+            "reply_rate": round(sum(1 for l in s if l.replied) / n * 100, 1) if n else 0,
+        }
+
+    return {
+        "id": c.id, "name": c.name, "description": c.description,
+        "status": c.status, "campaign_type": c.campaign_type,
+        "target_tags": c.target_tags or [], "target_statuses": c.target_statuses or [],
+        "sending_window_start": c.sending_window_start,
+        "sending_window_end": c.sending_window_end,
+        "sending_days": c.sending_days or [],
+        "timezone": c.timezone,
+        "total_sent": c.total_sent,
+        "created_at": str(c.created_at),
+        "updated_at": str(c.updated_at) if c.updated_at else None,
+        "steps": [
+            {
+                "id": s.id, "step_order": s.step_order,
+                "subject": s.subject, "body_html": s.body_html,
+                "body_text": s.body_text,
+                "delay_days": s.delay_days, "delay_hours": s.delay_hours,
+                "send_if": s.send_if,
+                "ab_variants": s.ab_variants,
+                "stats": step_stats(s.id),
+            }
+            for s in c.steps
+        ],
+        "stats": {
+            "total_sent": len(sent),
+            "opened": sum(1 for l in sent if l.opened),
+            "clicked": sum(1 for l in sent if l.clicked),
+            "replied": sum(1 for l in sent if l.replied),
+            "bounced": sum(1 for l in logs if l.status == "bounced"),
+            "failed": sum(1 for l in logs if l.status == "failed"),
+            "open_rate": round(sum(1 for l in sent if l.opened) / len(sent) * 100, 1) if sent else 0,
+            "click_rate": round(sum(1 for l in sent if l.clicked) / len(sent) * 100, 1) if sent else 0,
+            "reply_rate": round(sum(1 for l in sent if l.replied) / len(sent) * 100, 1) if sent else 0,
+        },
+    }
+
+
+class CampaignUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    target_tags: Optional[list[str]] = None
+    target_statuses: Optional[list[str]] = None
+    sending_window_start: Optional[str] = None
+    sending_window_end: Optional[str] = None
+    sending_days: Optional[list[int]] = None
+    timezone: Optional[str] = None
+
+
+@app.patch("/api/campaigns/{campaign_id}", tags=["Campaigns"])
+def update_campaign(
+    campaign_id: str, data: CampaignUpdate,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    mgr = CampaignManager(db, workspace_id)
+    c = mgr.get_campaign(campaign_id)
+    if not c:
+        raise HTTPException(404, "Campaign not found")
+    for k, v in data.model_dump(exclude_none=True).items():
+        setattr(c, k, v)
+    db.commit()
+    return {"id": campaign_id, "status": "updated"}
+
+
+class StepUpdate(BaseModel):
+    subject: Optional[str] = None
+    body_html: Optional[str] = None
+    body_text: Optional[str] = None
+    delay_days: Optional[int] = None
+    delay_hours: Optional[int] = None
+    send_if: Optional[str] = None
+
+
+@app.patch("/api/campaigns/{campaign_id}/steps/{step_id}", tags=["Campaigns"])
+def update_campaign_step(
+    campaign_id: str, step_id: str, data: StepUpdate,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    mgr = CampaignManager(db, workspace_id)
+    c = mgr.get_campaign(campaign_id)
+    if not c:
+        raise HTTPException(404, "Campaign not found")
+    step = next((s for s in c.steps if s.id == step_id), None)
+    if not step:
+        raise HTTPException(404, "Step not found")
+    for k, v in data.model_dump(exclude_none=True).items():
+        setattr(step, k, v)
+    db.commit()
+    return {"id": step_id, "status": "updated"}
+
+
+@app.delete("/api/campaigns/{campaign_id}/steps/{step_id}", tags=["Campaigns"])
+def delete_campaign_step(
+    campaign_id: str, step_id: str,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    mgr = CampaignManager(db, workspace_id)
+    c = mgr.get_campaign(campaign_id)
+    if not c:
+        raise HTTPException(404, "Campaign not found")
+    step = next((s for s in c.steps if s.id == step_id), None)
+    if not step:
+        raise HTTPException(404, "Step not found")
+    db.delete(step)
+    db.commit()
+    return {"id": step_id, "status": "deleted"}
+
+
+@app.get("/api/campaigns/{campaign_id}/target-leads", tags=["Campaigns"])
+def campaign_target_leads(
+    campaign_id: str, limit: int = 100,
+    db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
+):
+    """Leads matching this campaign's targeting tags + statuses."""
+    mgr = CampaignManager(db, workspace_id)
+    c = mgr.get_campaign(campaign_id)
+    if not c:
+        raise HTTPException(404, "Campaign not found")
+    leads = LeadManager(db, workspace_id).get_leads_for_campaign(
+        campaign_id=campaign_id,
+        target_tags=c.target_tags,
+        target_statuses=c.target_statuses or ["new"],
+        exclude_contacted_in_campaign=False,
+        limit=limit,
+    )
+    total = LeadManager(db, workspace_id).get_leads_for_campaign(
+        campaign_id=campaign_id,
+        target_tags=c.target_tags,
+        target_statuses=c.target_statuses or ["new"],
+        exclude_contacted_in_campaign=False,
+        limit=10000,
+    )
+    return {
+        "total": len(total),
+        "leads": [
+            {
+                "id": l.id, "email": l.email,
+                "first_name": l.first_name, "last_name": l.last_name,
+                "company": l.company, "title": l.title,
+                "status": l.status, "score": l.score,
+            }
+            for l in leads
+        ],
+    }
+
+
 @app.post("/api/campaigns/{campaign_id}/steps", tags=["Campaigns"])
 def add_campaign_step(
     campaign_id: str, data: StepCreate,
@@ -567,19 +787,22 @@ def pause_campaign(
 
 @app.post("/api/campaigns/{campaign_id}/run", tags=["Campaigns"])
 async def run_campaign(
-    campaign_id: str,
+    campaign_id: str, force: bool = False,
     db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
 ):
-    results = await CampaignManager(db, workspace_id).run_campaign(campaign_id)
-    return {"campaign_id": campaign_id, "results": results}
+    """Run a campaign. By default honors sending window; pass ?force=true to override."""
+    results = await CampaignManager(db, workspace_id).run_campaign(campaign_id, force=force)
+    return {"campaign_id": campaign_id, "force": force, "results": results}
 
 
 @app.post("/api/campaigns/{campaign_id}/steps/{step_id}/run", tags=["Campaigns"])
 async def run_campaign_step(
-    campaign_id: str, step_id: str, max_sends: int = 500,
+    campaign_id: str, step_id: str, max_sends: int = 500, force: bool = False,
     db: Session = Depends(get_db), workspace_id: str = Depends(get_workspace_id),
 ):
-    return await CampaignManager(db, workspace_id).execute_campaign_step(campaign_id, step_id, max_sends)
+    return await CampaignManager(db, workspace_id).execute_campaign_step(
+        campaign_id, step_id, max_sends, force=force,
+    )
 
 
 # ──────────────────────────────────────────────
@@ -638,11 +861,44 @@ def track_click(tracking_id: str, url: str, request: Request, db: Session = Depe
     raise HTTPException(404, "Link not found")
 
 
-@app.get("/unsubscribe/{tracking_id}", tags=["Tracking"])
+@app.get("/unsubscribe/{tracking_id}", response_class=HTMLResponse, tags=["Tracking"])
 def unsubscribe(tracking_id: str, db: Session = Depends(get_db)):
     tracker = TrackingManager(db)
-    tracker.record_unsubscribe(tracking_id=tracking_id)
-    return {"message": "You have been unsubscribed successfully."}
+    success = tracker.record_unsubscribe(tracking_id=tracking_id)
+
+    if success:
+        bg, fg = "#dcfce7", "#16a34a"
+        icon = '<polyline points="20 6 9 17 4 12"/>'
+        heading = "You have been unsubscribed"
+        msg = "You will not receive any further emails from us. We are sorry to see you go."
+    else:
+        bg, fg = "#fef3c7", "#d97706"
+        icon = '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>'
+        heading = "Already unsubscribed"
+        msg = "This email address is already on our suppression list."
+
+    page = (
+        '<!DOCTYPE html><html lang="en"><head>'
+        '<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>Unsubscribed</title><style>'
+        'body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;'
+        'background:#f5f7fa;display:flex;align-items:center;justify-content:center;'
+        'min-height:100vh;margin:0;padding:24px}'
+        '.card{background:white;border-radius:14px;padding:48px 36px;max-width:460px;width:100%;'
+        'box-shadow:0 10px 40px rgba(0,0,0,0.08);text-align:center}'
+        f'.icon{{width:64px;height:64px;border-radius:50%;background:{bg};color:{fg};'
+        'display:inline-flex;align-items:center;justify-content:center;margin-bottom:18px}'
+        'h1{font-size:22px;color:#111;margin:0 0 8px}'
+        'p{color:#555;line-height:1.6;margin:0 0 6px;font-size:14px}'
+        '.small{font-size:12px;color:#999;margin-top:18px}'
+        '</style></head><body><div class="card">'
+        f'<div class="icon"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">{icon}</svg></div>'
+        f'<h1>{heading}</h1>'
+        f'<p>{msg}</p>'
+        '<p class="small">If this was a mistake, reply to one of our previous emails and we will restore you.</p>'
+        '</div></body></html>'
+    )
+    return HTMLResponse(content=page)
 
 
 # ──────────────────────────────────────────────
@@ -789,10 +1045,36 @@ def list_inbox(
             "is_starred": r.is_starred,
             "lead_id": r.lead_id,
             "campaign_id": r.campaign_id,
+            "ai_classification": r.ai_classification,
             "received_at": str(r.received_at) if r.received_at else None,
         }
         for r in replies
     ]
+
+
+@app.post("/api/inbox/{reply_id}/regenerate-draft", tags=["Inbox"])
+async def regenerate_ai_draft(
+    reply_id: str,
+    db: Session = Depends(get_db),
+    workspace_id: str = Depends(get_workspace_id),
+):
+    """Re-run AI classification + drafting on a reply."""
+    from src.core.models import Reply
+    from src.routines.ai_reply_handler import classify_and_draft
+    r = db.query(Reply).filter(Reply.id == reply_id, Reply.workspace_id == workspace_id).first()
+    if not r:
+        raise HTTPException(404)
+    lead = db.query(Lead).filter(Lead.id == r.lead_id).first() if r.lead_id else None
+    from src.core.models import EmailLog
+    original = db.query(EmailLog).filter(EmailLog.id == r.email_log_id).first() if r.email_log_id else None
+    result = await classify_and_draft(r, lead, original)
+    r.ai_classification = result["classification"]
+    r.ai_action = result["action"]
+    r.ai_draft_subject = result["draft_subject"]
+    r.ai_draft_body_html = result["draft_body"]
+    r.ai_drafted_at = utcnow()
+    db.commit()
+    return result
 
 
 @app.get("/api/inbox/stats", tags=["Inbox"])
@@ -840,6 +1122,12 @@ def get_reply(
         "message_id": r.message_id,
         "in_reply_to": r.in_reply_to,
         "is_read": r.is_read, "is_archived": r.is_archived, "is_starred": r.is_starred,
+        "ai_classification": r.ai_classification,
+        "ai_action": r.ai_action,
+        "ai_draft_subject": r.ai_draft_subject,
+        "ai_draft_body_html": r.ai_draft_body_html,
+        "ai_drafted_at": str(r.ai_drafted_at) if r.ai_drafted_at else None,
+        "ai_draft_sent": r.ai_draft_sent,
         "received_at": str(r.received_at) if r.received_at else None,
         "lead": {
             "id": lead.id, "first_name": lead.first_name, "last_name": lead.last_name,

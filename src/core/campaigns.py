@@ -5,6 +5,7 @@ import logging
 import os
 import random
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jinja2 import Template
 from sqlalchemy.orm import Session
@@ -246,8 +247,39 @@ class CampaignManager:
         # Filter by send_if condition
         return [l for l in leads if self._should_send_step(step, l.id, campaign.id)]
 
-    async def execute_campaign_step(self, campaign_id: str, step_id: str, max_sends: int = 500) -> dict:
-        """Execute a single campaign step for eligible leads."""
+    @staticmethod
+    def is_in_sending_window(campaign: Campaign, now_utc: datetime | None = None) -> tuple[bool, str]:
+        """Check if NOW falls within the campaign's sending window + days, in its timezone."""
+        now_utc = now_utc or datetime.now(timezone.utc)
+        try:
+            tz = ZoneInfo(campaign.timezone or "UTC")
+        except ZoneInfoNotFoundError:
+            tz = ZoneInfo("UTC")
+        local = now_utc.astimezone(tz)
+
+        # Day check (Mon=0 .. Sun=6)
+        sending_days = campaign.sending_days if campaign.sending_days is not None else [0, 1, 2, 3, 4]
+        if local.weekday() not in sending_days:
+            return False, f"outside sending days (today={local.strftime('%A')}, allowed={sending_days})"
+
+        # Time window check
+        try:
+            ws_h, ws_m = map(int, (campaign.sending_window_start or "09:00").split(":"))
+            we_h, we_m = map(int, (campaign.sending_window_end or "17:00").split(":"))
+        except Exception:
+            ws_h, ws_m, we_h, we_m = 9, 0, 17, 0
+        cur_minutes = local.hour * 60 + local.minute
+        start_minutes = ws_h * 60 + ws_m
+        end_minutes = we_h * 60 + we_m
+        if not (start_minutes <= cur_minutes <= end_minutes):
+            return False, (
+                f"outside sending window (now={local.strftime('%H:%M %Z')}, "
+                f"allowed={campaign.sending_window_start}-{campaign.sending_window_end} {campaign.timezone})"
+            )
+        return True, "ok"
+
+    async def execute_campaign_step(self, campaign_id: str, step_id: str, max_sends: int = 500, force: bool = False) -> dict:
+        """Execute a single campaign step for eligible leads. Honors schedule unless force=True."""
         campaign = self.get_campaign(campaign_id)
         step = self.db.query(CampaignStep).filter(CampaignStep.id == step_id).first()
 
@@ -255,6 +287,15 @@ class CampaignManager:
             return {"error": "Campaign or step not found"}
         if campaign.status != "active":
             return {"error": f"Campaign is {campaign.status}, not active"}
+
+        if not force:
+            in_window, reason = self.is_in_sending_window(campaign)
+            if not in_window:
+                return {
+                    "campaign": campaign.name, "step": step.step_order,
+                    "skipped": True, "reason": reason,
+                    "sent": 0, "failed": 0,
+                }
 
         leads = self._get_step_eligible_leads(campaign, step)[:max_sends]
         if not leads:
@@ -302,15 +343,20 @@ class CampaignManager:
             "failed": failed,
         }
 
-    async def run_campaign(self, campaign_id: str) -> list[dict]:
-        """Run all steps of a campaign that have eligible leads."""
+    async def run_campaign(self, campaign_id: str, force: bool = False) -> list[dict]:
+        """Run all steps of a campaign that have eligible leads. Honors schedule unless force=True."""
         campaign = self.get_campaign(campaign_id)
         if not campaign or campaign.status != "active":
             return [{"error": "Campaign not active"}]
 
+        if not force:
+            in_window, reason = self.is_in_sending_window(campaign)
+            if not in_window:
+                return [{"campaign": campaign.name, "skipped": True, "reason": reason, "sent": 0, "failed": 0}]
+
         results = []
         for step in campaign.steps:
-            result = await self.execute_campaign_step(campaign.id, step.id)
+            result = await self.execute_campaign_step(campaign.id, step.id, force=force)
             results.append(result)
 
         return results
