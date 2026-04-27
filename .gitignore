@@ -1,0 +1,77 @@
+# Secrets / credentials
+.env
+.env.local
+.env.*.local
+.htpasswd
+*.pem
+*.key
+secrets/
+credentials/
+accounts.txt
+*api_key*
+*api-key*
+
+# Database & data
+data/*.db
+data/*.db-journal
+data/*.db.backup-*
+data/*.db.bak
+data/*.sqlite
+data/*.sqlite3
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+logs/
+*.log
+*.log.*
+
+# Lead data (PII)
+*.csv
+!data/sample_leads.csv
+*.xlsx
+*.xls
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.venv/
+build/
+dist/
+*.egg-info/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node (if frontend gets a build pipeline later)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Claude Code local config
+.claude/settings.local.json
+
+# Temp / build artifacts
+*.tar.gz
+*.zip
+tmp/
+temp/
+mx_cache.json

@@ -1,0 +1,3 @@
+email,first_name,last_name,company,title,industry,website,location
+john.doe@example.com,John,Doe,Acme Corp,VP of Sales,SaaS,https://acme.com,New York
+jane.smith@example.com,Jane,Smith,TechStart Inc,Head of Growth,Technology,https://techstart.io,San Francisco
